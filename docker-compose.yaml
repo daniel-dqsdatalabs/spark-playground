@@ -1,0 +1,205 @@
+services:
+  # Unity Catalog Server
+  unity-catalog:
+    image: unitycatalog/unitycatalog
+    container_name: unity-catalog
+    ports:
+      - "8080:8080" # API Server
+    volumes:
+      - unity-data:/opt/unitycatalog/data
+      - ./data/catalogs:/etc/unitycatalog/catalogs
+      - ./scripts:/scripts
+    networks:
+      - stack-network
+
+  # Unity Catalog UI
+  unity-catalog-ui:
+    image: unitycatalog/unitycatalog-ui:main
+    container_name: unity-catalog-ui
+    ports:
+      - "3000:3000" # Web UI
+    environment:
+      - UNITY_CATALOG_URL=http://unity-catalog:8080
+    depends_on:
+      - unity-catalog
+    networks:
+      - stack-network
+
+  # Spark Master
+  spark-master:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: spark-master
+    hostname: spark-master
+    ports:
+      - "8088:8080" # Spark Master Web UI
+      - "7077:7077" # Spark Master Port
+      - "4040:4040" # Spark Application UI
+      - "15002:15002" # Spark Connect
+    environment:
+      - SPARK_MASTER_OPTS=-Dspark.deploy.defaultCores=2
+      - PYSPARK_PYTHON=python3
+      - PYSPARK_DRIVER_PYTHON=python3
+    volumes:
+      - ./data:/data
+      - ./tests:/tests
+      - ./scripts:/scripts
+      - ./conf/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf:ro
+      - ./conf/log4j2.properties:/opt/spark/conf/log4j2.properties:ro
+      - spark-logs:/opt/spark/logs
+      - warehouse:/data/warehouse
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        sleep 10
+        /opt/spark/sbin/start-master.sh
+        /opt/spark/sbin/start-connect-server.sh
+        sleep infinity
+    depends_on:
+      - unity-catalog
+    networks:
+      - stack-network
+
+  # Spark Worker 1
+  spark-worker-1:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: spark-worker-1
+    hostname: spark-worker-1
+    ports:
+      - "8081:8081" # Worker 1 Web UI
+    environment:
+      - SPARK_WORKER_CORES=2
+      - SPARK_WORKER_MEMORY=2g
+      - SPARK_WORKER_WEBUI_PORT=8081
+      - SPARK_WORKER_OPTS=-Dspark.worker.cleanup.enabled=true -Dspark.worker.cleanup.interval=1800
+      - PYSPARK_PYTHON=python3
+    volumes:
+      - ./data:/data
+      - ./conf/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf:ro
+      - ./conf/log4j2.properties:/opt/spark/conf/log4j2.properties:ro
+      - spark-worker-1-logs:/opt/spark/logs
+      - warehouse:/data/warehouse
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        sleep 20
+        /opt/spark/sbin/start-worker.sh spark://spark-master:7077
+        # Keep container running
+        sleep infinity
+    depends_on:
+      - spark-master
+    networks:
+      - stack-network
+
+  # Spark Worker 2
+  spark-worker-2:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: spark-worker-2
+    hostname: spark-worker-2
+    ports:
+      - "8082:8081" # Worker 2 Web UI
+    environment:
+      - SPARK_WORKER_CORES=2
+      - SPARK_WORKER_MEMORY=2g
+      - SPARK_WORKER_WEBUI_PORT=8081
+      - SPARK_WORKER_OPTS=-Dspark.worker.cleanup.enabled=true -Dspark.worker.cleanup.interval=1800
+      - PYSPARK_PYTHON=python3
+    volumes:
+      - ./data:/data
+      - ./conf/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf:ro
+      - ./conf/log4j2.properties:/opt/spark/conf/log4j2.properties:ro
+      - spark-worker-2-logs:/opt/spark/logs
+      - warehouse:/data/warehouse
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        sleep 20
+        /opt/spark/sbin/start-worker.sh spark://spark-master:7077
+        # Keep container running
+        sleep infinity
+    depends_on:
+      - spark-master
+    networks:
+      - stack-network
+
+  kafka:
+    image: apache/kafka:4.1.1
+    container_name: kafka
+    ports:
+      - "9092:9092"
+      - "9094:9094"
+    environment:
+      # KRaft settings
+      KAFKA_NODE_ID: 0
+      KAFKA_PROCESS_ROLES: controller,broker
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 0@kafka:9093
+      # Listeners
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:9094
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://localhost:9094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_DELETE_TOPIC_ENABLE: true
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/opt/kafka/bin/kafka-topics.sh",
+          "--bootstrap-server=localhost:9092",
+          "--list",
+        ]
+      start_period: 15s
+      interval: 10s
+    networks:
+      - stack-network
+
+  init-kafka:
+    image: apache/kafka:4.1.1
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command: |
+      "
+      echo 'Waiting for Kafka to be ready...'
+      # This loop checks if the broker is accepting connections on port 9092
+      until /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka:9092 > /dev/null 2>&1; do
+        echo 'Kafka is not ready yet... waiting 2 seconds'
+        sleep 2
+      done
+      # blocks until kafka is reachable
+      /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list
+      echo -e 'Creating Kafka topics'
+      /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic numbers --replication-factor 1 --partitions 1
+      /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic rate-data --replication-factor 1 --partitions 1
+
+      echo -e 'Successfully created the following topics:'
+      /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list
+      "
+    networks:
+      - stack-network
+
+networks:
+  stack-network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16
+
+volumes:
+  unity-data:
+    driver: local
+  warehouse:
+    driver: local
+  spark-logs:
+    driver: local
+  spark-worker-1-logs:
+    driver: local
+  spark-worker-2-logs:
+    driver: local
